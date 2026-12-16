@@ -8,8 +8,6 @@ class PayTRServiceProvider extends ServiceProvider
 {
     /**
      * Bootstrap services.
-     *
-     * @return void
      */
     public function boot(): void
     {
@@ -19,13 +17,13 @@ class PayTRServiceProvider extends ServiceProvider
 
         $this->loadViewsFrom(__DIR__.'/../Resources/views', 'paytr');
 
+        $this->publishes([__DIR__.'/../Resources/assets' => public_path('vendor/paytr')], 'paytr-assets');
+
         $this->app->register(EventServiceProvider::class);
     }
 
     /**
      * Register services.
-     *
-     * @return void
      */
     public function register(): void
     {
@@ -34,17 +32,15 @@ class PayTRServiceProvider extends ServiceProvider
 
     /**
      * Register package config.
-     *
-     * @return void
      */
     protected function registerConfig(): void
     {
         $this->mergeConfigFrom(
-            dirname(__DIR__) . '/Config/paymentmethods.php', 'payment_methods'
+            dirname(__DIR__).'/Config/paymentmethods.php', 'payment_methods'
         );
 
         $this->mergeConfigFrom(
-            dirname(__DIR__) . '/Config/system.php', 'core'
+            dirname(__DIR__).'/Config/system.php', 'core'
         );
     }
 }
