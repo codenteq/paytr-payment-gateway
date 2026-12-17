@@ -32,6 +32,9 @@
         "issues": "https://github.com/codenteq/paytr-payment-gateway/issues",
         "email": "info@codenteq.com"
     },
+    "require": {
+        "php": "^8.2|^8.3|^8.4"
+    },
     "funding": [
         {
             "type": "github",

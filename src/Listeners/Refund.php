@@ -2,80 +2,98 @@
 
 namespace Webkul\PayTR\Listeners;
 
-use Webkul\Admin\Listeners\Base;
-use Webkul\Admin\Mail\Order\RefundedNotification;
+use Illuminate\Support\Facades\Http;
+use Webkul\PayTR\Payment\PayTR;
 
-class Refund extends Base
+class Refund
 {
     /**
-     * After order is created
+     * Create a new listener instance.
+     *
+     * @return void
+     */
+    public function __construct(
+        protected PayTR $paytr
+    ) {
+        //
+    }
+
+    /**
+     * After refund is created.
      */
     public function afterCreated(\Webkul\Sales\Contracts\Refund $refund): void
     {
         $this->refundOrder($refund);
-
-        try {
-            if (! core()->getConfigData('emails.general.notifications.emails.general.notifications.new_refund')) {
-                return;
-            }
-
-            $this->prepareMail($refund, new RefundedNotification($refund));
-        } catch (\Exception $e) {
-            report($e);
-        }
     }
 
     /**
-     * After Refund is created
+     * Process refund via PayTR API.
      */
     public function refundOrder(\Webkul\Sales\Contracts\Refund $refund): void
     {
         $order = $refund->order;
 
-        $merchant_id = env('PAYTR_MERCHANT_ID', 'null');
-        $merchant_key = env('PAYTR_MERCHANT_KEY', 'null');
-        $merchant_salt = env('PAYTR_MERCHANT_SALT', 'null');
-
-        $merchant_oid   = $order->payment->additional['order_id'];
-
-        $return_amount  = $refund->grand_total;
-
-        $paytr_token=base64_encode(hash_hmac('sha256',$merchant_id.$merchant_oid.$return_amount.$merchant_salt,$merchant_key,true));
-
-        $post_vals=array('merchant_id'=>$merchant_id,
-            'merchant_oid'=>$merchant_oid,
-            'return_amount'=>$return_amount,
-            'paytr_token'=>$paytr_token);
-
-        $ch=curl_init();
-        curl_setopt($ch, CURLOPT_URL, "https://www.paytr.com/odeme/iade");
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-        curl_setopt($ch, CURLOPT_POST, 1) ;
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $post_vals);
-        curl_setopt($ch, CURLOPT_FRESH_CONNECT, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 90);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 90);
-
-        $result = @curl_exec($ch);
-
-        if(curl_errno($ch))
-        {
-            echo curl_error($ch);
-            curl_close($ch);
-            exit;
+        if (! $order || $order->payment?->method !== 'paytr') {
+            return;
         }
 
-        curl_close($ch);
-
-        $result=json_decode($result,1);
-
-        if($result['status']=='success')
-        {
-            echo 'ok';
+        if ($refund->total_qty <= 0) {
+            return;
         }
-        else
-        {
-            echo $result['err_no']." - ".$result['err_msg'];
+
+        $merchantId = (string) $this->paytr->getMerchantId();
+        $merchantKey = (string) $this->paytr->getMerchantKey();
+        $merchantSalt = (string) $this->paytr->getMerchantSalt();
+
+        if ($merchantId === '' || $merchantKey === '' || $merchantSalt === '') {
+            logger()->warning('PayTR refund skipped: missing credentials', ['order_id' => $order->id]);
+
+            return;
+        }
+
+        $additional = $order->payment->additional;
+
+        if (is_string($additional)) {
+            $additional = json_decode($additional, true);
+        }
+
+        $merchantOid = is_array($additional) ? ($additional['order_id'] ?? null) : null;
+
+        if (empty($merchantOid)) {
+            logger()->warning('PayTR refund skipped: missing merchant_oid', ['order_id' => $order->id]);
+
+            return;
+        }
+
+        $returnAmount = number_format((float) $refund->grand_total, 2, '.', '');
+        $paytrToken = base64_encode(hash_hmac('sha256', $merchantId.$merchantOid.$returnAmount.$merchantSalt, $merchantKey, true));
+
+        try {
+            $response = Http::asForm()
+                ->timeout(30)
+                ->post('https://www.paytr.com/odeme/iade', [
+                    'merchant_id'   => $merchantId,
+                    'merchant_oid'  => $merchantOid,
+                    'return_amount' => $returnAmount,
+                    'paytr_token'   => $paytrToken,
+                ]);
+
+            $result = $response->json();
+
+            if (! $response->successful() || ! is_array($result) || ($result['status'] ?? '') !== 'success') {
+                logger()->error('PayTR refund failed', [
+                    'order_id' => $order->id,
+                    'status'   => $response->status(),
+                    'response' => $result ?? $response->body(),
+                ]);
+            } else {
+                logger()->info('PayTR refund succeeded', [
+                    'order_id'     => $order->id,
+                    'merchant_oid' => $merchantOid,
+                ]);
+            }
+        } catch (\Throwable $e) {
+            report($e);
         }
     }
 }

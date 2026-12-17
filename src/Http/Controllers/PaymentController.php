@@ -2,9 +2,16 @@
 
 namespace Webkul\PayTR\Http\Controllers;
 
+use Illuminate\Contracts\View\View;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
 use Webkul\Checkout\Facades\Cart;
+use Webkul\Checkout\Models\Cart as CartModel;
 use Webkul\Customer\Models\Customer;
+use Webkul\PayTR\Payment\PayTR;
 use Webkul\Sales\Models\OrderPayment;
 use Webkul\Sales\Repositories\InvoiceRepository;
 use Webkul\Sales\Repositories\OrderRepository;
@@ -18,184 +25,283 @@ class PaymentController extends Controller
      * @return void
      */
     public function __construct(
-        protected OrderRepository   $orderRepository,
-        protected InvoiceRepository $invoiceRepository
-    )
-    {
+        protected OrderRepository $orderRepository,
+        protected InvoiceRepository $invoiceRepository,
+        protected PayTR $paytr
+    ) {
         //
     }
 
     /**
-     * Redirects to the PayTR server.
-     *
-     * \Illuminate\Contracts\View\View
-     * \Illuminate\Foundation\Application
-     * \Illuminate\Contracts\View\Factory
-     * \Illuminate\Contracts\Foundation\Application
+     * Redirects to the PayTR iframe payment page.
      */
-    public function redirect(): \Illuminate\Contracts\View\View|\Illuminate\Foundation\Application|\Illuminate\Contracts\View\Factory|\Illuminate\Contracts\Foundation\Application
+    public function redirect(Request $request): View|RedirectResponse
     {
         $cart = Cart::getCart();
+
+        if (! $cart || $cart->items->isEmpty() || ! $cart->billing_address) {
+            return redirect()->route('shop.checkout.cart.index')
+                ->with('error', 'Cart or billing address is missing.');
+        }
+
+        $merchantId = (string) $this->paytr->getMerchantId();
+        $merchantKey = (string) $this->paytr->getMerchantKey();
+        $merchantSalt = (string) $this->paytr->getMerchantSalt();
+
+        if ($merchantId === '' || $merchantKey === '' || $merchantSalt === '') {
+            return redirect()->route('shop.checkout.cart.index')
+                ->with('error', 'PayTR payment gateway is not properly configured.');
+        }
+
         $address = $cart->billing_address;
-        $user = Customer::find($cart->customer_id);
+        $user = $cart->customer_id ? Customer::find($cart->customer_id) : null;
 
-        $merchant_id = env('PAYTR_MERCHANT_ID', 'null');
-        $merchant_key = env('PAYTR_MERCHANT_KEY', 'null');
-        $merchant_salt = env('PAYTR_MERCHANT_SALT', 'null');
+        $email = (string) ($user?->email ?: ($cart->customer_email ?: $address->email));
+        $paymentAmount = (int) round((float) $cart->grand_total * 100);
 
-        $email = $user['email'];
+        if ($paymentAmount <= 0 || $email === '') {
+            return redirect()->route('shop.checkout.cart.index')
+                ->with('error', 'Invalid order amount or customer email.');
+        }
 
-        $payment_amount = $cart['grand_total'] * 100;
+        // PayTR requires alphanumeric merchant_oid (no special chars).
+        $merchantOid = 'PAYTR'.date('YmdHis').random_int(100000, 999999);
 
-        $merchant_oid = rand(100000, 999999);
+        $userName = trim(($cart->customer_first_name ?: $address->first_name).' '.($cart->customer_last_name ?: $address->last_name));
+        $userAddress = (string) ($address->address ?: 'N/A');
+        $userPhone = (string) ($user?->phone ?: ($address->phone ?: '05000000000'));
+        $merchantOkUrl = route('paytr.success');
+        $merchantFailUrl = route('paytr.cancel');
 
-        session(['payment_transaction_id' => $merchant_oid]);
-
-        $user_name = $cart['customer_first_name'] . ' ' . $cart['customer_last_name'];
-
-        $user_address = $address['address'];
-
-        $user_phone = $user['phone'];
-
-        $merchant_ok_url = route('paytr.success');
-
-        $merchant_fail_url = route('paytr.cancel');
-
-        $user_baskets = [];
-        foreach ($cart['items'] as $product) {
-            $user_baskets[] = [
-                $product['name'],
-                number_format($product['total'], 2, '.', ''),
-                $product['quantity']
+        $userBaskets = [];
+        foreach ($cart->items as $product) {
+            $userBaskets[] = [
+                $product->name,
+                number_format((float) $product->price, 2, '.', ''),
+                (int) $product->quantity,
             ];
         }
 
-        $user_basket = base64_encode(json_encode($user_baskets));
-
-        if( isset( $_SERVER["HTTP_CLIENT_IP"] ) ) {
-            $ip = $_SERVER["HTTP_CLIENT_IP"];
-        } elseif( isset( $_SERVER["HTTP_X_FORWARDED_FOR"] ) ) {
-            $ip = $_SERVER["HTTP_X_FORWARDED_FOR"];
-        } else {
-            $ip = $_SERVER["REMOTE_ADDR"];
+        $userBasket = base64_encode(json_encode($userBaskets));
+        $userIp = $request->ip() ?: '127.0.0.1';
+        $timeoutLimit = '30';
+        $debugOn = $this->paytr->isDebugOn() ? 1 : 0;
+        $testMode = $this->paytr->isSandbox() ? 1 : 0;
+        $noInstallment = 0;
+        $maxInstallment = 0;
+        $currency = strtoupper((string) ($cart->cart_currency_code ?: 'TL'));
+        if ($currency === 'TRY') {
+            $currency = 'TL';
         }
 
-        $user_ip = $ip;
+        $hashStr = $merchantId.$userIp.$merchantOid.$email.$paymentAmount.$userBasket.$noInstallment.$maxInstallment.$currency.$testMode;
+        $paytrToken = base64_encode(hash_hmac('sha256', $hashStr.$merchantSalt, $merchantKey, true));
 
-        $timeout_limit = "30";
+        $postVals = [
+            'merchant_id'       => $merchantId,
+            'user_ip'           => $userIp,
+            'merchant_oid'      => $merchantOid,
+            'email'             => $email,
+            'payment_amount'    => $paymentAmount,
+            'paytr_token'       => $paytrToken,
+            'user_basket'       => $userBasket,
+            'debug_on'          => $debugOn,
+            'no_installment'    => $noInstallment,
+            'max_installment'   => $maxInstallment,
+            'user_name'         => $userName,
+            'user_address'      => $userAddress,
+            'user_phone'        => $userPhone,
+            'merchant_ok_url'   => $merchantOkUrl,
+            'merchant_fail_url' => $merchantFailUrl,
+            'timeout_limit'     => $timeoutLimit,
+            'currency'          => $currency,
+            'test_mode'         => $testMode,
+        ];
 
-        $debug_on = 1;
+        try {
+            $response = Http::asForm()
+                ->timeout(20)
+                ->post('https://www.paytr.com/odeme/api/get-token', $postVals);
+        } catch (\Throwable $e) {
+            report($e);
 
-        $test_mode = 1;
+            return redirect()->route('shop.checkout.cart.index')
+                ->with('error', 'PayTR connection error.');
+        }
 
-        $no_installment = 0;
+        $result = $response->json();
 
-        $max_installment = 0;
+        if (! $response->successful() || ! is_array($result) || ($result['status'] ?? '') !== 'success' || empty($result['token'])) {
+            logger()->error('PayTR get-token failed', [
+                'status' => $response->status(),
+                'reason' => is_array($result) ? ($result['reason'] ?? null) : $response->body(),
+            ]);
 
-        $currency = $cart['cart_currency_code'];
+            return redirect()->route('shop.checkout.cart.index')
+                ->with('error', 'PayTR payment initialization failed.');
+        }
 
-        $hash_str = $merchant_id . $user_ip . $merchant_oid . $email . $payment_amount . $user_basket . $no_installment . $max_installment . $currency . $test_mode;
-        $paytr_token = base64_encode(hash_hmac('sha256', $hash_str . $merchant_salt, $merchant_key, true));
-        $post_vals = array(
-            'merchant_id' => $merchant_id,
-            'user_ip' => $user_ip,
-            'merchant_oid' => $merchant_oid,
-            'email' => $email,
-            'payment_amount' => $payment_amount,
-            'paytr_token' => $paytr_token,
-            'user_basket' => $user_basket,
-            'debug_on' => $debug_on,
-            'no_installment' => $no_installment,
-            'max_installment' => $max_installment,
-            'user_name' => $user_name,
-            'user_address' => $user_address,
-            'user_phone' => $user_phone,
-            'merchant_ok_url' => $merchant_ok_url,
-            'merchant_fail_url' => $merchant_fail_url,
-            'timeout_limit' => $timeout_limit,
-            'currency' => $currency,
-            'test_mode' => $test_mode
-        );
+        $token = $result['token'];
 
-        $ch = curl_init();
-        curl_setopt($ch, CURLOPT_URL, "https://www.paytr.com/odeme/api/get-token");
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-        curl_setopt($ch, CURLOPT_POST, 1);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, $post_vals);
-        curl_setopt($ch, CURLOPT_FRESH_CONNECT, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 20);
+        Cache::put("paytr_pending_{$merchantOid}", [
+            'merchant_oid' => $merchantOid,
+            'cart_id'      => $cart->id,
+            'amount'       => $paymentAmount,
+        ], now()->addHours(2));
 
-        $result = @curl_exec($ch);
-
-        if(curl_errno($ch))
-            die("PAYTR IFRAME connection error. err:".curl_error($ch));
-
-        curl_close($ch);
-
-        $result=json_decode($result,1);
-
-        if($result['status']=='success')
-            $token=$result['token'];
-        else
-            die("PAYTR IFRAME failed. reason:".$result['reason']);
+        session([
+            'paytr_merchant_oid'     => $merchantOid,
+            'payment_transaction_id' => $merchantOid,
+        ]);
 
         return view('paytr::iframe', compact('token'));
     }
 
     /**
-     * Redirects to the PayTR server.
+     * Handle PayTR server-to-server webhook callback.
+     * PayTR expects plain-text "OK" (HTTP 200) on valid notifications.
      */
-    public function callback(Request $request): \Illuminate\Http\RedirectResponse
+    public function callback(Request $request): Response
     {
-        $post = $request->all();
+        $merchantOid = (string) $request->input('merchant_oid', '');
+        $status = (string) $request->input('status', '');
+        $totalAmount = (string) $request->input('total_amount', '');
+        $receivedHash = (string) $request->input('hash', '');
 
-        $merchant_key = env('PAYTR_MERCHANT_KEY', 'null');
-        $merchant_salt = env('PAYTR_MERCHANT_SALT', 'null');
+        $merchantKey = (string) $this->paytr->getMerchantKey();
+        $merchantSalt = (string) $this->paytr->getMerchantSalt();
 
-        $hash = base64_encode( hash_hmac('sha256', $post['merchant_oid'].$merchant_salt.$post['status'].$post['total_amount'], $merchant_key, true) );
+        if ($merchantOid === '' || $status === '' || $totalAmount === '' || $receivedHash === '') {
+            return response('PAYTR notification failed: missing parameters', 400);
+        }
 
-        if( $hash != $post['hash'] )
-            die('PAYTR notification failed: bad hash');
+        $expectedHash = base64_encode(
+            hash_hmac('sha256', $merchantOid.$merchantSalt.$status.$totalAmount, $merchantKey, true)
+        );
 
-        if( $post['status'] == 'success' ) {
-            return redirect()->route('paytr.success');
-        } else {
-            return redirect()->route('paytr.cancel');
+        if (! hash_equals($expectedHash, $receivedHash)) {
+            logger()->warning('PayTR callback rejected: bad hash', [
+                'merchant_oid' => $merchantOid,
+            ]);
+
+            return response('PAYTR notification failed: bad hash', 400);
+        }
+
+        $lock = Cache::lock("paytr_order_{$merchantOid}", 30);
+
+        if (! $lock->get()) {
+            return response('LOCKED', 503);
+        }
+
+        try {
+            if (Cache::get("paytr_completed_{$merchantOid}")) {
+                return response('OK', 200);
+            }
+
+            $pending = Cache::get("paytr_pending_{$merchantOid}");
+
+            if ($status !== 'success') {
+                Cache::forget("paytr_pending_{$merchantOid}");
+                Cache::put("paytr_failed_{$merchantOid}", true, now()->addHours(2));
+
+                return response('OK', 200);
+            }
+
+            if (! is_array($pending) || empty($pending['cart_id'])) {
+                logger()->warning('PayTR callback received for unknown pending transaction', [
+                    'merchant_oid' => $merchantOid,
+                ]);
+
+                return response('OK', 200);
+            }
+
+            if ((int) $totalAmount < (int) $pending['amount']) {
+                logger()->warning('PayTR callback amount mismatch', [
+                    'merchant_oid' => $merchantOid,
+                    'received'     => (int) $totalAmount,
+                    'expected'     => (int) $pending['amount'],
+                ]);
+
+                return response('PAYTR notification failed: amount mismatch', 400);
+            }
+
+            $cart = CartModel::with([
+                'items', 'items.children', 'items.product',
+                'billing_address', 'shipping_address',
+                'shipping_rates', 'payment', 'channel', 'customer',
+            ])->find($pending['cart_id']);
+
+            if (! $cart) {
+                return response('OK', 200);
+            }
+
+            $data = (new OrderResource($cart))->jsonSerialize();
+
+            $order = $this->orderRepository->create($data);
+
+            $this->savePaymentTransactionId($order['id'], $merchantOid);
+
+            if ($order->canInvoice()) {
+                $this->invoiceRepository->create($this->prepareInvoiceData($order));
+            }
+
+            $cart->update(['is_active' => false]);
+
+            Cache::put("paytr_completed_{$merchantOid}", $order->id, now()->addHours(2));
+            Cache::forget("paytr_pending_{$merchantOid}");
+
+            return response('OK', 200);
+        } catch (\Throwable $e) {
+            report($e);
+
+            return response('ERROR', 500);
+        } finally {
+            $lock->release();
         }
     }
 
     /**
-     * Place an order and redirect to the success page.
-     *
-     * @throws \Exception
+     * Redirect customer to checkout success only after PayTR webhook verification.
      */
-    public function success(): \Illuminate\Http\RedirectResponse
+    public function success(): RedirectResponse
     {
-        $cart = Cart::getCart();
+        $merchantOid = (string) session('paytr_merchant_oid', '');
 
-        $data = (new OrderResource($cart))->jsonSerialize();
+        if ($merchantOid === '') {
+            return redirect()->route('shop.checkout.cart.index')
+                ->with('error', 'PayTR payment session not found.');
+        }
 
-        $order = $this->orderRepository->create($data);
+        // Wait briefly in case browser redirect arrives slightly before PayTR's server-to-server webhook.
+        $orderId = null;
+        for ($attempt = 0; $attempt < 6; $attempt++) {
+            $orderId = Cache::get("paytr_completed_{$merchantOid}");
 
-        $this->savePaymentTransactionId($order['id']);
+            if ($orderId || Cache::get("paytr_failed_{$merchantOid}")) {
+                break;
+            }
 
-        if ($order->canInvoice()) {
-            $this->invoiceRepository->create($this->prepareInvoiceData($order));
+            usleep(500000);
+        }
+
+        if (! $orderId) {
+            return redirect()->route('shop.checkout.cart.index')
+                ->with('error', 'PayTR payment could not be verified yet. Please contact support if charged.');
         }
 
         Cart::deActivateCart();
-
-        session()->flash('order_id', $order->id);
+        session()->forget(['paytr_merchant_oid', 'payment_transaction_id']);
+        session()->flash('order_id', $orderId);
 
         return redirect()->route('shop.checkout.onepage.success');
     }
 
     /**
-    /**
      * Redirect to the cart page with error message.
      */
-    public function failure(): \Illuminate\Http\RedirectResponse
+    public function failure(): RedirectResponse
     {
+        session()->forget(['paytr_merchant_oid', 'payment_transaction_id']);
         session()->flash('error', 'PayTR payment was either cancelled or the transaction failed.');
 
         return redirect()->route('shop.checkout.cart.index');
@@ -221,8 +327,10 @@ class PaymentController extends Controller
     /**
      * Saves the payment transaction ID to the database.
      */
-    protected function savePaymentTransactionId(int $orderId): void
+    protected function savePaymentTransactionId(int $orderId, string $merchantOid): void
     {
-        OrderPayment::where('order_id', $orderId)->update(['additional' => json_encode(['order_id' => session('payment_transaction_id')])]);
+        OrderPayment::where('order_id', $orderId)->update([
+            'additional' => json_encode(['order_id' => $merchantOid]),
+        ]);
     }
 }
