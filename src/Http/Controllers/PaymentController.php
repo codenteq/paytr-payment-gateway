@@ -77,7 +77,7 @@ class PaymentController extends Controller
         foreach ($cart->items as $product) {
             $userBaskets[] = [
                 $product->name,
-                number_format((float) $product->total, 2, '.', ''),
+                number_format((float) $product->price, 2, '.', ''),
                 (int) $product->quantity,
             ];
         }
